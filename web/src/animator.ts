@@ -1,5 +1,12 @@
 export type AnyEl = Record<string, any>;
 
+export interface ViewState {
+  scrollX: number;
+  scrollY: number;
+  zoom: number;
+  manual?: boolean;
+}
+
 export interface Op {
   kind: "add" | "update" | "remove" | "clear" | "camera";
   set?: AnyEl[];
@@ -189,12 +196,32 @@ export class Animator {
   private token = 0;
   private loopActive = false;
   private fits = 0;
+  private lastRenderAt = 0;
   onBusy: (busy: boolean) => void = () => {};
   onDebug: (msg: string) => void = () => {};
+  onCameraLocked: () => void = () => {};
   debugEnabled = false;
+  private cameraLocked = false;
 
   private debug(msg: string): void {
     if (this.debugEnabled) this.onDebug(msg);
+  }
+
+  /** True while the animator itself is driving updateScene (used to ignore echo onChange events). */
+  isServerRendering(): boolean {
+    return Date.now() - this.lastRenderAt < 140;
+  }
+
+  isCameraLocked(): boolean {
+    return this.cameraLocked;
+  }
+
+  /** Called when the user touches the canvas (wheel/pointer/touch); stop all automatic camera moves. */
+  lockCamera(): void {
+    if (this.cameraLocked) return;
+    this.cameraLocked = true;
+    this.debug("camera locked by user interaction");
+    this.onCameraLocked();
   }
 
   setApi(api: any): void {
@@ -205,42 +232,39 @@ export class Animator {
     this.drain();
   }
 
-  reset(elements: AnyEl[]): void {
+  reset(elements: AnyEl[], view?: ViewState | null): void {
     this.token += 1;
     this.current = null;
     this.queue = [];
     this.elements = (elements ?? []).map((e) => ({ ...e, index: null }));
     this.debug(`reset n=${this.elements.length} api=${!!this.api} first=${JSON.stringify(this.elements[0]?.id)}`);
     this.render();
-    if (this.elements.length) this.focus(undefined, 0.55, 1.15, 0);
+    if (view && Number.isFinite(view.scrollX) && Number.isFinite(view.scrollY) && Number.isFinite(view.zoom) && view.zoom > 0) {
+      if (view.manual) this.cameraLocked = true;
+      this.restoreView(view);
+    } else if (this.elements.length) {
+      this.focus(undefined, 0.55, 1.15, 0);
+    }
     this.drain();
+  }
+
+  private restoreView(view: ViewState): void {
+    if (!this.api) return;
+    try {
+      this.api.updateScene({
+        appState: { scrollX: view.scrollX, scrollY: view.scrollY, zoom: { value: view.zoom } },
+      });
+    } catch (err) {
+      console.warn("[animator] restoreView failed", err);
+    }
   }
 
   enqueue(ops: Op[], _seq?: number): void {
-    if (this.current || this.queue.length) this.fastForward();
+    // Append to the queue instead of fast-forwarding the current animation.
+    // This is what makes incremental tool calls play one after another, and prevents
+    // a follow-up call (focus/save/next drawing step) from flashing the full diagram.
     this.queue.push(...ops);
     this.drain();
-  }
-
-  /** Instantly finish whatever is playing or queued so the next ops start from a clean final state. */
-  private fastForward(): void {
-    this.token += 1;
-    const applyFinal = (op: Op) => {
-      if (op.kind === "clear") {
-        this.elements = [];
-        return;
-      }
-      if (op.set) for (const el of op.set) this.upsert(el);
-      if (op.removeIds?.length) {
-        const rm = new Set(op.removeIds);
-        this.elements = this.elements.filter((e) => !rm.has(e.id));
-      }
-    };
-    if (this.current) applyFinal(this.current);
-    for (const op of this.queue) applyFinal(op);
-    this.current = null;
-    this.queue = [];
-    this.render();
   }
 
   private find(id: string): AnyEl | undefined {
@@ -265,6 +289,7 @@ export class Animator {
 
   private render(): void {
     if (!this.api) return;
+    this.lastRenderAt = Date.now();
     try {
       this.api.updateScene({ elements: this.elements.map((e) => ({ ...e, index: null })) });
       if (this.debugEnabled) {
@@ -277,7 +302,7 @@ export class Animator {
   }
 
   private focus(targetIds: string[] | undefined, zoomFactor = 0.55, maxZoom = 1.2, duration = 500): void {
-    if (!this.api) return;
+    if (!this.api || this.cameraLocked) return;
     let targets = this.elements.filter((e) => !e.isDeleted);
     if (targetIds && targetIds.length) {
       const wanted = new Set(targetIds);

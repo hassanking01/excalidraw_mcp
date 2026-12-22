@@ -77,7 +77,16 @@ async function main(): Promise<void> {
   }
 
   // MCP stdio server
-  const server = new McpServer({ name: "excalidraw-live", version: "0.1.0" });
+  const server = new McpServer(
+    { name: "excalidraw-live", version: "0.2.0" },
+    {
+      instructions:
+        "You are drawing live on a shared Excalidraw canvas the user is watching. " +
+        "Stream the drawing: call draw_elements in many small sequential calls (1–3 elements per call) as you think, starting with a shape or text then arrows/labels/notes. Never batch a whole diagram into one call. " +
+        "Never call clear_canvas unless the user explicitly asks to clear/reset/wipe. For a new question, leave old drawings untouched and start in fresh space: call get_scene and use nextArea, or pass place:'right' to draw_elements. If the user asks about what is currently visible, use get_scene and update/annotate those elements instead of redrawing. " +
+        "Keep lines away from writing: connect shapes with arrows using from/to element ids (server routes around nodes/labels/notes), and do not draw lines across text. Every call animates immediately and queues smoothly behind previous calls.",
+    },
+  );
   registerTools(server, invoke);
   const transport = new StdioServerTransport();
 

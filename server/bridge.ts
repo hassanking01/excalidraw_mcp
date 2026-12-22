@@ -148,7 +148,9 @@ export function startBridge(rootDir: string, port: number, webDir: string): Prom
       try {
         const msg = JSON.parse(String(data));
         if (msg?.type === "log") log(`[page:${msg.level ?? "log"}] ${msg.text ?? ""}`);
-        if (msg?.type === "hello" || msg?.type === "sync") store.sendScene(ws);
+        if (msg?.type === "sync") store.sendScene(ws);
+        if (msg?.type === "user_sync") store.applyUserElements(msg.elements);
+        if (msg?.type === "view") store.setView(msg.view);
       } catch {
         /* ignore non-JSON */
       }

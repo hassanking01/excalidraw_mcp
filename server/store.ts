@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import type { WebSocket } from "ws";
-import type { Element } from "./constants.js";
+import { FONT_LEXEND, type Element } from "./constants.js";
 import { sanitizeId } from "./elements.js";
 
 export interface Op {
@@ -26,12 +26,20 @@ export interface Op {
   maxZoom?: number;
 }
 
+export interface ViewState {
+  scrollX: number;
+  scrollY: number;
+  zoom: number;
+  manual?: boolean;
+}
+
 export class SceneStore {
   readonly rootDir: string;
   readonly scenesDir: string;
   readonly currentFile: string;
   elements: Element[] = [];
   files: Record<string, any> = {};
+  view: ViewState | null = null;
   clients = new Set<WebSocket>();
   seq = 0;
   private counters = new Map<string, number>();
@@ -52,15 +60,59 @@ export class SceneStore {
       const loaded = Array.isArray(raw?.elements) ? raw.elements : [];
       this.elements = loaded
         .filter((e: any) => e && typeof e === "object" && !e.isDeleted)
-        .map((e: any) => ({ ...e, index: null }));
+        .map((e: any) => {
+          const next = { ...e, index: null };
+          // Enforce the chosen canvas font (Lexend) on any older saved text.
+          if (next.type === "text" && next.fontFamily !== FONT_LEXEND) {
+            next.fontFamily = FONT_LEXEND;
+            next.version = Math.max(1, next.version ?? 1) + 1;
+            next.versionNonce = Math.floor(Math.random() * 2147483647);
+          }
+          return next;
+        });
       this.files = raw?.files && typeof raw.files === "object" ? raw.files : {};
+      const st = raw?.appState;
+      if (st && typeof st === "object") {
+        const scrollX = Number(st.scrollX);
+        const scrollY = Number(st.scrollY);
+        const zoom = Number(st.zoom?.value ?? st.zoom);
+        if (Number.isFinite(scrollX) && Number.isFinite(scrollY) && Number.isFinite(zoom) && zoom > 0) {
+          this.view = { scrollX, scrollY, zoom, manual: st.manualView === true || st.cameraLocked === true };
+        }
+      }
     } catch {
       this.elements = [];
     }
   }
 
   scenePayload(): { type: "excalidraw"; version: number; source: string; elements: Element[]; appState: Record<string, any>; files: Record<string, any> } {
-    return { type: "excalidraw", version: 2, source: "excalidraw-live-mcp", elements: this.elements, appState: {}, files: this.files };
+    const appState: Record<string, any> = {};
+    if (this.view) {
+      appState.scrollX = this.view.scrollX;
+      appState.scrollY = this.view.scrollY;
+      appState.zoom = { value: this.view.zoom };
+      if (this.view.manual) appState.manualView = true;
+    }
+    return { type: "excalidraw", version: 2, source: "excalidraw-live-mcp", elements: this.elements, appState, files: this.files };
+  }
+
+  /** Replace elements with manual edits coming from the browser page (no echo back to it). */
+  applyUserElements(elements: any[]): void {
+    if (!Array.isArray(elements)) return;
+    this.elements = elements
+      .filter((e) => e && typeof e === "object" && !e.isDeleted)
+      .map((e) => ({ ...e, index: null }));
+    this.schedulePersist();
+  }
+
+  setView(view: any): void {
+    if (!view || typeof view !== "object") return;
+    const scrollX = Number(view.scrollX);
+    const scrollY = Number(view.scrollY);
+    const zoom = Number(view.zoom);
+    if (!Number.isFinite(scrollX) || !Number.isFinite(scrollY) || !Number.isFinite(zoom) || zoom <= 0) return;
+    this.view = { scrollX, scrollY, zoom, manual: view.manual === true };
+    this.schedulePersist();
   }
 
   schedulePersist(): void {
@@ -131,7 +183,9 @@ export class SceneStore {
   }
 
   sendScene(ws: WebSocket): void {
-    if (ws.readyState === 1) ws.send(JSON.stringify({ type: "scene", elements: this.elements, files: this.files, seq: this.seq }));
+    if (ws.readyState === 1) {
+      ws.send(JSON.stringify({ type: "scene", elements: this.elements, files: this.files, view: this.view, seq: this.seq }));
+    }
   }
 
   sendOps(ops: Op[]): number {

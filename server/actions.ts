@@ -1,7 +1,7 @@
 import {
   COLORS,
   DARK,
-  FONT_HAND,
+  FONT_DEFAULT,
   MUTED,
   clamp,
   normalizeShape,
@@ -23,6 +23,7 @@ import {
   buildText,
   bump,
   estimateNodeSize,
+  lineCrossesObstacles,
   measureText,
   nodeTextMaxWidth,
   placeEdgeLabel,
@@ -178,13 +179,54 @@ export function drawDiagram(store: SceneStore, args: any) {
   } else {
     let minX = Infinity;
     let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
     for (const p of plans) {
       const pos = layout.positions.get(p.key) ?? { x: 0, y: 0 };
       minX = Math.min(minX, pos.x);
       minY = Math.min(minY, pos.y);
+      maxX = Math.max(maxX, pos.x + p.size.width);
+      maxY = Math.max(maxY, pos.y + p.size.height);
     }
-    const offX = 100 - minX;
-    const offY = 100 - minY;
+    if (!Number.isFinite(minX)) {
+      minX = 0;
+      minY = 0;
+      maxX = 0;
+      maxY = 0;
+    }
+    const existing = boundsOf(store.elements);
+    const place = String(args.place ?? "right").toLowerCase();
+    const explicitX = num(args.x, NaN);
+    const explicitY = num(args.y, NaN);
+    let originX: number;
+    let originY: number;
+    if (Number.isFinite(explicitX) || Number.isFinite(explicitY)) {
+      originX = Number.isFinite(explicitX) ? explicitX : 100;
+      originY = Number.isFinite(explicitY) ? explicitY : 100;
+    } else if (!existing || place === "here" || place === "origin") {
+      originX = 100;
+      originY = 100;
+    } else {
+      const margin = 180;
+      const w = maxX - minX;
+      const h = maxY - minY;
+      if (place === "below" || place === "down" || place === "bottom") {
+        originX = existing.minX;
+        originY = existing.maxY + margin;
+      } else if (place === "left") {
+        originX = existing.minX - w - margin;
+        originY = existing.minY;
+      } else if (place === "above" || place === "top" || place === "up") {
+        originX = existing.minX;
+        originY = existing.minY - h - margin;
+      } else {
+        // Default for a new question: put the new diagram in fresh space to the right.
+        originX = existing.maxX + margin;
+        originY = existing.minY;
+      }
+    }
+    const offX = originX - minX;
+    const offY = originY - minY;
     for (const p of plans) {
       const pos = layout.positions.get(p.key) ?? { x: 0, y: 0 };
       positions.set(p.key, { x: pos.x + offX, y: pos.y + offY });
@@ -205,13 +247,49 @@ export function drawDiagram(store: SceneStore, args: any) {
   const keyByElementId = new Map<string, string>();
   for (const [key, pair] of nodeMap) keyByElementId.set(pair.node.id, key);
 
-  /* ---- build edges ---- */
+  /* ---- notes / texts (placed before edges so arrows/labels can avoid them) ---- */
+  const nodeEls = plans.flatMap((p) => {
+    const np = nodeMap.get(p.key)!;
+    return np.text ? [np.node, np.text] : [np.node];
+  });
+  const nb = boundsOf(nodeEls);
+  let cursorX = nb ? nb.minX : 100;
+  let cursorY = nb ? nb.maxY + 70 : 100;
+  const noteEls: Element[] = [];
+  for (const raw of textsIn) {
+    const spec = typeof raw === "string" ? { text: raw } : { ...raw };
+    const rawText = String(spec.text ?? spec.label ?? "");
+    if (!rawText.trim()) continue;
+    const hasX = Number.isFinite(num(spec.x, NaN));
+    const hasY = Number.isFinite(num(spec.y, NaN));
+    const wrapW = num(spec.width ?? spec.maxWidth, 480);
+    const id = store.uniqueId(spec.id, "t");
+    const x = hasX ? num(spec.x, cursorX) : cursorX;
+    const y = hasY ? num(spec.y, cursorY) : cursorY;
+    const el = buildText(
+      {
+        ...spec,
+        text: rawText,
+        x,
+        y,
+        width: wrapW,
+        fontSize: num(spec.fontSize, 19),
+        color: resolveColor(spec.color ?? spec.textColor) ?? DARK,
+      },
+      id,
+    );
+    noteEls.push(el);
+    if (!hasX && !hasY) {
+      cursorY = el.y + el.height + 20;
+    }
+  }
+
+  /* ---- build edges: arrows first (avoiding all writing), then labels ---- */
   const containerFinal = new Map<string, Element>();
-  const edgeResults: Array<{ arrow: Element; label?: Element; patched: Element[] }> = [];
-  const edgeLabels: Element[] = [];
   const nodeBoxes = plans.map((p) => nodeMap.get(p.key)!.node);
-  const allBoxes = boundsOf(nodeBoxes) ?? undefined;
-  const labelBoxes: Element[] = [];
+  const arrowObstacles: Element[] = [...nodeBoxes, ...noteEls];
+  const allBoxes = boundsOf(arrowObstacles) ?? undefined;
+  const arrowDrafts: Array<{ e: any; arrow: Element; patched: Element[] }> = [];
   for (const e of edges) {
     const srcPair = nodeMap.get(e.from)!;
     const dstPair = nodeMap.get(e.to)!;
@@ -259,6 +337,7 @@ export function drawDiagram(store: SceneStore, args: any) {
       startArrowhead: startHead,
       groupIds: e.group ? [String(e.group)] : undefined,
       outside: allBoxes,
+      obstacles: arrowObstacles,
     });
     if (!arrow) continue;
 
@@ -274,61 +353,35 @@ export function drawDiagram(store: SceneStore, args: any) {
     };
     addBinding(e.from);
     if (e.to !== e.from) addBinding(e.to);
+    arrowDrafts.push({ e, arrow, patched });
+  }
 
+  const allArrows = arrowDrafts.map((d) => d.arrow);
+  const labelBoxes: Element[] = [];
+  const edgeResults: Array<{ arrow: Element; label?: Element; patched: Element[] }> = [];
+  for (const draft of arrowDrafts) {
+    const { e, arrow, patched } = draft;
     let labelEl: Element | undefined;
     if (e.label !== undefined && e.label !== null && String(e.label).trim().length > 0) {
       const raw = String(e.label);
       const labelFs = num(e.labelFontSize, 15);
       const labelColor = resolveColor(e.labelColor) ?? MUTED;
-      const wrapped = measureText(raw, labelFs, FONT_HAND, 180);
-      const pos = placeEdgeLabel(arrow, wrapped.width, wrapped.height, [...nodeBoxes, ...labelBoxes]);
+      const wrapped = measureText(raw, labelFs, FONT_DEFAULT, 180);
+      const pos = placeEdgeLabel(
+        arrow,
+        wrapped.width,
+        wrapped.height,
+        [...arrowObstacles, ...labelBoxes],
+        allArrows,
+      );
       labelBoxes.push({ x: pos.x, y: pos.y, width: wrapped.width, height: wrapped.height });
       const labelId = store.uniqueId(null, "t");
       labelEl = buildText(
         { text: raw, x: pos.x, y: pos.y, width: 180, fontSize: labelFs, color: labelColor, textAlign: "center", group: e.group },
         labelId,
       );
-      edgeLabels.push(labelEl);
     }
-
     edgeResults.push({ arrow, label: labelEl, patched });
-  }
-
-  /* ---- notes / texts ---- */
-  const nodeEls = plans.flatMap((p) => {
-    const np = nodeMap.get(p.key)!;
-    return np.text ? [np.node, np.text] : [np.node];
-  });
-  const nb = boundsOf(nodeEls);
-  let cursorX = nb ? nb.minX : 100;
-  let cursorY = nb ? nb.maxY + 70 : 100;
-  const noteEls: Element[] = [];
-  for (const raw of textsIn) {
-    const spec = typeof raw === "string" ? { text: raw } : { ...raw };
-    const rawText = String(spec.text ?? spec.label ?? "");
-    if (!rawText.trim()) continue;
-    const hasX = Number.isFinite(num(spec.x, NaN));
-    const hasY = Number.isFinite(num(spec.y, NaN));
-    const wrapW = num(spec.width ?? spec.maxWidth, 480);
-    const id = store.uniqueId(spec.id, "t");
-    const x = hasX ? num(spec.x, cursorX) : cursorX;
-    const y = hasY ? num(spec.y, cursorY) : cursorY;
-    const el = buildText(
-      {
-        ...spec,
-        text: rawText,
-        x,
-        y,
-        width: wrapW,
-        fontSize: num(spec.fontSize, 19),
-        color: resolveColor(spec.color ?? spec.textColor) ?? DARK,
-      },
-      id,
-    );
-    noteEls.push(el);
-    if (!hasX && !hasY) {
-      cursorY = el.y + el.height + 20;
-    }
   }
 
   /* ---- ops (ordered): nodes, edges, notes ---- */
@@ -412,12 +465,68 @@ function prefixForType(type: string): string {
 }
 
 export function drawElements(store: SceneStore, args: any) {
-  const specs: any[] = Array.isArray(args.elements) ? args.elements : [];
-  if (!specs.length) throw new Error("draw_elements needs an elements array");
+  const specsIn: any[] = Array.isArray(args.elements) ? args.elements : [];
+  if (!specsIn.length) throw new Error("draw_elements needs an elements array");
+  const MAX_PER_CALL = 6;
+  if (specsIn.length > MAX_PER_CALL) {
+    throw new Error(
+      `draw_elements is for live incremental drawing: got ${specsIn.length} elements in one call. Send 1–3 elements per call (max ${MAX_PER_CALL}) and call draw_elements again for the next pieces.`,
+    );
+  }
   const snapshot = store.elements.slice();
   const created: Element[] = [];
   const createdById = new Map<string, number>();
   const ops: Op[] = [];
+
+  // Optional placement of a whole new batch in fresh space (right/below/left/above of existing content).
+  const place = String(args.place ?? "").toLowerCase();
+  let specs = specsIn;
+  if (["right", "below", "left", "above", "new", "down", "top", "bottom", "up"].includes(place)) {
+    const existing = boundsOf(store.elements);
+    if (existing) {
+      const hasBindings = specsIn.some((s) => s && typeof s === "object" && (s.from !== undefined || s.to !== undefined));
+      if (!hasBindings) {
+        let minX = Infinity;
+        let minY = Infinity;
+        let maxX = -Infinity;
+        let maxY = -Infinity;
+        for (const s of specsIn) {
+          if (!s || typeof s !== "object") continue;
+          const sx = num(s.x, 0);
+          const sy = num(s.y, 0);
+          const sw = num(s.w ?? s.width, 100);
+          const sh = num(s.h ?? s.height, 100);
+          minX = Math.min(minX, sx);
+          minY = Math.min(minY, sy);
+          maxX = Math.max(maxX, sx + sw);
+          maxY = Math.max(maxY, sy + sh);
+        }
+        if (Number.isFinite(minX)) {
+          const margin = 180;
+          let originX: number;
+          let originY: number;
+          if (place === "below" || place === "down" || place === "bottom") {
+            originX = existing.minX;
+            originY = existing.maxY + margin;
+          } else if (place === "left") {
+            originX = existing.minX - (maxX - minX) - margin;
+            originY = existing.minY;
+          } else if (place === "above" || place === "top" || place === "up") {
+            originX = existing.minX;
+            originY = existing.minY - (maxY - minY) - margin;
+          } else {
+            originX = existing.maxX + margin;
+            originY = existing.minY;
+          }
+          const dx = originX - minX;
+          const dy = originY - minY;
+          specs = specsIn.map((s) => (s && typeof s === "object" ? { ...s, x: num(s.x, 0) + dx, y: num(s.y, 0) + dy } : s));
+        }
+      }
+    }
+  }
+
+  const obstacleSnapshot = (): Element[] => [...store.elements, ...created];
 
   const findAny = (id: string): Element | undefined => {
     const idx = createdById.get(id);
@@ -501,6 +610,7 @@ export function drawElements(store: SceneStore, args: any) {
           if (!src) throw new Error(`elements[${i}]: "from" element "${spec.from}" not found (create it first or earlier in the same call)`);
           if (!dst) throw new Error(`elements[${i}]: "to" element "${spec.to}" not found (create it first or earlier in the same call)`);
           const routing = spec.routing ?? spec.route ?? (spec.elbow ? "elbow" : "straight");
+          const obstacles = obstacleSnapshot();
           el = buildArrowBetween(src, dst, {
             ...common,
             routing,
@@ -508,6 +618,7 @@ export function drawElements(store: SceneStore, args: any) {
             endSide: spec.endSide,
             startArrowhead: type === "arrow" ? normHead(spec.startArrowhead, spec.both || spec.startArrow ? "arrow" : null) : null,
             endArrowhead: type === "arrow" ? normHead(spec.endArrowhead ?? spec.arrowhead, "arrow") : null,
+            obstacles,
           });
           if (el) {
             if (type === "line") {
@@ -540,11 +651,37 @@ export function drawElements(store: SceneStore, args: any) {
             ];
           }
           if (abs.length === 1) abs.push([abs[0][0] + 0.01, abs[0][1] + 0.01]);
+          let roundness = spec.roundness === undefined ? (abs.length > 2 ? null : { type: 2 }) : spec.roundness;
+          // Explicit straight lines must not be painted across existing writing; reroute around it.
+          if (abs.length === 2) {
+            const near = (pt: [number, number], el: Element) =>
+              pt[0] >= el.x - 8 &&
+              pt[0] <= el.x + el.width + 8 &&
+              pt[1] >= el.y - 8 &&
+              pt[1] <= el.y + el.height + 8;
+            const obstacles = obstacleSnapshot().filter((o) => !near(abs[0], o) && !near(abs[1], o));
+            if (lineCrossesObstacles(abs, obstacles)) {
+              const mk = (pt: [number, number], tag: string): Element =>
+                baseElement("rectangle", { id: `__tmp_${tag}`, x: pt[0] - 0.0005, y: pt[1] - 0.0005, width: 0.001, height: 0.001 });
+              const srcTmp = mk(abs[0], "src");
+              const dstTmp = mk(abs[1], "dst");
+              const routed = buildArrowBetween(srcTmp, dstTmp, {
+                id: `${id}__route`,
+                routing: "straight",
+                gap: 0,
+                obstacles,
+              });
+              if (routed && Array.isArray(routed.points) && routed.points.length > 2) {
+                abs = (routed.points as Array<[number, number]>).map(([px, py]) => [routed.x + px, routed.y + py] as [number, number]);
+                roundness = null;
+              }
+            }
+          }
           el = buildLinearFromAbs(type as "arrow" | "line", abs, {
             ...common,
             startArrowhead: type === "arrow" ? normHead(spec.startArrowhead, spec.both || spec.startArrow ? "arrow" : null) : null,
             endArrowhead: type === "arrow" ? normHead(spec.endArrowhead ?? spec.arrowhead, "arrow") : null,
-            roundness: spec.roundness === undefined ? (abs.length > 2 ? null : { type: 2 }) : spec.roundness,
+            roundness,
           });
         }
         if (!el) throw new Error(`elements[${i}]: could not build ${type}`);
@@ -696,7 +833,7 @@ function parseUpdate(el: Element, upd: any) {
         own.fontSize = Number(v);
         break;
       case "fontFamily":
-        own.fontFamily = resolveFontFamily(v, el.fontFamily ?? FONT_HAND);
+        own.fontFamily = resolveFontFamily(v, el.fontFamily ?? FONT_DEFAULT);
         break;
       case "group":
         own.groupIds = v ? [String(v)] : [];
@@ -734,8 +871,12 @@ function buildUpdateOp(store: SceneStore, el: Element, upd: any): Op | null {
   if (el.type === "text") {
     const old = el;
     const fs = own.fontSize !== undefined ? own.fontSize : old.fontSize;
-    const ff = own.fontFamily !== undefined ? own.fontFamily : old.fontFamily;
-    const textChanged = newText !== undefined || own.fontSize !== undefined || own.fontFamily !== undefined;
+    const ff = FONT_DEFAULT;
+    const textChanged =
+      newText !== undefined ||
+      own.fontSize !== undefined ||
+      own.fontFamily !== undefined ||
+      old.fontFamily !== FONT_DEFAULT;
     const container = old.containerId ? store.get(old.containerId) : undefined;
     const patch: Record<string, any> = { ...own };
     if (textColorSet) patch.strokeColor = textColor;
@@ -797,7 +938,7 @@ function buildUpdateOp(store: SceneStore, el: Element, upd: any): Op | null {
   if (!oldBound && newText !== undefined) {
     const next = { ...el, ...containerOwn };
     const fs = extraOwn.fontSize ?? 20;
-    const ff = extraOwn.fontFamily ?? FONT_HAND;
+    const ff = extraOwn.fontFamily ?? FONT_DEFAULT;
     const m = measureText(newText, fs, ff, nodeTextMaxWidth(shape, next.width));
     const textId = store.uniqueId(null, "t");
     const t = buildText(
@@ -835,13 +976,14 @@ function buildUpdateOp(store: SceneStore, el: Element, upd: any): Op | null {
   let textChanged = false;
   if (oldBound) {
     const fs = extraOwn.fontSize ?? oldBound.fontSize ?? 20;
-    const ff = extraOwn.fontFamily ?? oldBound.fontFamily ?? FONT_HAND;
+    const ff = FONT_DEFAULT;
     const raw = newText !== undefined ? newText : oldBound.text;
     const next = { ...el, ...containerOwn };
     const needLayout =
       newText !== undefined ||
       extraOwn.fontSize !== undefined ||
       extraOwn.fontFamily !== undefined ||
+      oldBound.fontFamily !== FONT_DEFAULT ||
       "width" in containerOwn ||
       "height" in containerOwn ||
       "x" in containerOwn ||
@@ -967,11 +1109,17 @@ export function getScene(store: SceneStore, args: any) {
     items.push(item);
   }
   const b = boundsOf(store.elements);
+  const margin = 180;
   return {
     ok: true,
     count: items.length,
     items,
     bounds: b ? { x: round(b.minX), y: round(b.minY), w: round(b.maxX - b.minX), h: round(b.maxY - b.minY) } : null,
+    // Fresh empty space to the right of existing content; use these coordinates when starting a new drawing
+    // without clearing the canvas.
+    nextArea: b
+      ? { x: round(b.maxX + margin), y: round(b.minY) }
+      : { x: 100, y: 100 },
   };
 }
 

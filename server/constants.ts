@@ -19,22 +19,12 @@ export const COLORS: Record<string, { stroke: string; bg: string }> = {
 export const DARK = "#1e1e1e";
 export const MUTED = "#495057";
 
-/** Font families known to Excalidraw: 5 = Excalifont (hand-drawn, default), 2 = Helvetica, 3 = Cascadia (code). */
-export const FONT_HAND = 5;
-export const FONT_NORMAL = 2;
-export const FONT_CODE = 3;
+/** All generated text uses Lexend (bundled local Google font, registered on the page as font family 4). */
+export const FONT_LEXEND = 4;
+export const FONT_DEFAULT = FONT_LEXEND;
 
-export function resolveFontFamily(v: unknown, fallback = FONT_HAND): number {
-  if (typeof v === "number" && [1, 2, 3, 5, 6, 7, 8, 9].includes(v)) return v;
-  if (typeof v === "string") {
-    const s = v.toLowerCase();
-    if (s === "normal" || s === "helvetica" || s === "sans" || s === "clean") return FONT_NORMAL;
-    if (s === "code" || s === "mono" || s === "cascadia") return FONT_CODE;
-    if (s === "hand" || s === "excalifont" || s === "virgil" || s === "sketch") return FONT_HAND;
-    const n = Number(v);
-    if ([1, 2, 3, 5, 6, 7, 8, 9].includes(n)) return n;
-  }
-  return fallback;
+export function resolveFontFamily(_v: unknown, _fallback = FONT_DEFAULT): number {
+  return FONT_LEXEND;
 }
 
 export function resolveColor(v: unknown): string | undefined {

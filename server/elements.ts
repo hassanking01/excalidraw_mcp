@@ -1,9 +1,7 @@
 import {
   COLORS,
   DARK,
-  FONT_HAND,
-  FONT_NORMAL,
-  FONT_CODE,
+  FONT_DEFAULT,
   resolveBg,
   resolveColor,
   resolveFontFamily,
@@ -29,6 +27,7 @@ export function uid(prefix = "el"): string {
 export const LINE_HEIGHT = 1.25;
 
 function charWeight(ch: string, family: number): number {
+  void family;
   const cp = ch.codePointAt(0)!;
   if (cp > 0x2e80) return 1.0; // CJK & friends
   if (ch === " ") return 0.3;
@@ -36,7 +35,7 @@ function charWeight(ch: string, family: number): number {
   if (/[mwMW@]/.test(ch)) return 0.92;
   if (/[A-Z]/.test(ch)) return 0.68;
   if (/[0-9]/.test(ch)) return 0.58;
-  if (/[a-z]/.test(ch)) return family === 2 ? 0.54 : 0.56;
+  if (/[a-z]/.test(ch)) return 0.55; // Lexend average advance
   if (/[^a-zA-Z0-9]/.test(ch)) return 0.5;
   return 0.58;
 }
@@ -58,7 +57,7 @@ export interface MeasuredText {
 export function measureText(
   raw: string,
   fontSize = 20,
-  fontFamily = FONT_HAND,
+  fontFamily = FONT_DEFAULT,
   maxWidth?: number,
 ): MeasuredText {
   const source = String(raw ?? "").replace(/\r/g, "");
@@ -178,7 +177,7 @@ export function nodeTextMaxWidth(shape: string, boxWidth: number): number {
 export function estimateNodeSize(spec: Record<string, any>): NodeSize {
   const shape = normalizeShape(spec.shape);
   const fontSize = num(spec.fontSize, 20);
-  const fontFamily = resolveFontFamily(spec.fontFamily, FONT_HAND);
+  const fontFamily = resolveFontFamily(spec.fontFamily, FONT_DEFAULT);
   const label = String(spec.label ?? spec.text ?? "");
   const natural = measureText(label, fontSize, fontFamily);
   const explicitW = num(spec.w ?? spec.width, NaN);
@@ -218,7 +217,7 @@ export function buildNode(
   const shapeRaw = normalizeShape(spec.shape);
   const shape = shapeRaw === "note" ? "rectangle" : shapeRaw;
   const fontSize = num(spec.fontSize, 20);
-  const fontFamily = resolveFontFamily(spec.fontFamily, FONT_HAND);
+  const fontFamily = resolveFontFamily(spec.fontFamily, FONT_DEFAULT);
   const paletteName = typeof spec.color === "string" && COLORS[spec.color.toLowerCase()] ? spec.color.toLowerCase() : "blue";
   const palette = COLORS[paletteName] ?? COLORS.blue;
   let strokeColor = resolveColor(spec.stroke ?? spec.strokeColor) ?? palette.stroke;
@@ -289,7 +288,7 @@ export function buildNode(
 /** Standalone (unbound) text element. Wraps when `width`/`maxWidth` is given. */
 export function buildText(spec: Record<string, any>, id: string): Element {
   const fontSize = num(spec.fontSize, 20);
-  const fontFamily = resolveFontFamily(spec.fontFamily, FONT_HAND);
+  const fontFamily = resolveFontFamily(spec.fontFamily, FONT_DEFAULT);
   const raw = String(spec.text ?? spec.label ?? "");
   const wrapW = num(spec.width ?? spec.maxWidth, NaN);
   const m = measureText(raw, fontSize, fontFamily, Number.isFinite(wrapW) && wrapW > 0 ? wrapW : undefined);
@@ -470,12 +469,257 @@ export interface ArrowOpts {
   gap?: number;
   /** Bounding box of surrounding boxes; used to route "below"/"above"/"far-right" around everything. */
   outside?: Box;
+  /** Elements that arrows/lines must not cross (nodes, notes, other writing). */
+  obstacles?: Element[];
+}
+
+function boxOfElement(el: Element): Box {
+  return { minX: el.x, minY: el.y, maxX: el.x + el.width, maxY: el.y + el.height };
+}
+
+function unionBoxes(boxes: Box[]): Box | null {
+  if (!boxes.length) return null;
+  return boxes.reduce<Box>(
+    (acc, b) => ({
+      minX: Math.min(acc.minX, b.minX),
+      minY: Math.min(acc.minY, b.minY),
+      maxX: Math.max(acc.maxX, b.maxX),
+      maxY: Math.max(acc.maxY, b.maxY),
+    }),
+    boxes[0],
+  );
+}
+
+/** Liang-Barsky-ish: does segment a-b intersect an axis-aligned box (expanded by pad)? */
+function segmentHitsBox(a: [number, number], b: [number, number], box: Box, pad = 4): boolean {
+  const minX = box.minX - pad;
+  const maxX = box.maxX + pad;
+  const minY = box.minY - pad;
+  const maxY = box.maxY + pad;
+  const dx = b[0] - a[0];
+  const dy = b[1] - a[1];
+  if (Math.max(a[0], b[0]) < minX || Math.min(a[0], b[0]) > maxX) return false;
+  if (Math.max(a[1], b[1]) < minY || Math.min(a[1], b[1]) > maxY) return false;
+  if (Math.abs(dx) < 1e-9 && Math.abs(dy) < 1e-9) {
+    return a[0] >= minX && a[0] <= maxX && a[1] >= minY && a[1] <= maxY;
+  }
+  // Liang-Barsky clipping
+  let t0 = 0;
+  let t1 = 1;
+  const clips: Array<[number, number]> = [
+    [-dx, a[0] - minX],
+    [dx, maxX - a[0]],
+    [-dy, a[1] - minY],
+    [dy, maxY - a[1]],
+  ];
+  for (const [p, q] of clips) {
+    if (Math.abs(p) < 1e-9) {
+      if (q < 0) return false;
+      continue;
+    }
+    const r = q / p;
+    if (p < 0) {
+      if (r > t1) return false;
+      if (r > t0) t0 = r;
+    } else {
+      if (r < t0) return false;
+      if (r < t1) t1 = r;
+    }
+  }
+  return t0 <= t1;
+}
+
+function polylineHitsBoxes(pts: Array<[number, number]>, boxes: Box[], pad = 4): boolean {
+  if (pts.length < 2) return false;
+  for (let i = 0; i < pts.length - 1; i++) {
+    for (const box of boxes) {
+      if (segmentHitsBox(pts[i], pts[i + 1], box, pad)) return true;
+    }
+  }
+  return false;
+}
+
+function polylineLen(pts: Array<[number, number]>): number {
+  let len = 0;
+  for (let i = 0; i < pts.length - 1; i++) {
+    len += Math.hypot(pts[i + 1][0] - pts[i][0], pts[i + 1][1] - pts[i][1]);
+  }
+  return len;
+}
+
+interface RouteCandidate {
+  pts: Array<[number, number]>;
+  roundness?: any;
+  startFocus?: number;
+  endFocus?: number;
+}
+
+function orthoCandidates(src: Element, dst: Element, boxes: Box[], gap: number): RouteCandidate[] {
+  const srcBox = boxOfElement(src);
+  const dstBox = boxOfElement(dst);
+  const sL = sidePoint(src, "left", gap);
+  const sR = sidePoint(src, "right", gap);
+  const sT = sidePoint(src, "top", gap);
+  const sB = sidePoint(src, "bottom", gap);
+  const eL = sidePoint(dst, "left", gap);
+  const eR = sidePoint(dst, "right", gap);
+  const eT = sidePoint(dst, "top", gap);
+  const eB = sidePoint(dst, "bottom", gap);
+  const midX = (sR.x + eL.x) / 2;
+  const midY = (sB.y + eT.y) / 2;
+  // For vertical detours (below/above), only obstacles overlapping the horizontal span matter.
+  const spanMinX = Math.min(srcBox.minX, dstBox.minX);
+  const spanMaxX = Math.max(srcBox.maxX, dstBox.maxX);
+  const xRelevant = boxes.filter((b) => b.maxX >= spanMinX - 8 && b.minX <= spanMaxX + 8);
+  const xBoxes = [...xRelevant, srcBox, dstBox];
+  const belowY = Math.max(...xBoxes.map((b) => b.maxY)) + 44;
+  const aboveY = Math.min(...xBoxes.map((b) => b.minY)) - 44;
+  // For horizontal detours (right/left), only obstacles overlapping the vertical span matter.
+  const spanMinY = Math.min(srcBox.minY, dstBox.minY);
+  const spanMaxY = Math.max(srcBox.maxY, dstBox.maxY);
+  const yRelevant = boxes.filter((b) => b.maxY >= spanMinY - 8 && b.minY <= spanMaxY + 8);
+  const yBoxes = [...yRelevant, srcBox, dstBox];
+  const rightX = Math.max(...yBoxes.map((b) => b.maxX)) + 44;
+  const leftX = Math.min(...yBoxes.map((b) => b.minX)) - 44;
+  const cands: RouteCandidate[] = [];
+
+  // horizontal elbows (start right -> end left, and reverse)
+  cands.push({
+    pts: [
+      [sR.x, sR.y],
+      [midX, sR.y],
+      [midX, eL.y],
+      [eL.x, eL.y],
+    ],
+    roundness: null,
+  });
+  cands.push({
+    pts: [
+      [sL.x, sL.y],
+      [(sL.x + eR.x) / 2, sL.y],
+      [(sL.x + eR.x) / 2, eR.y],
+      [eR.x, eR.y],
+    ],
+    roundness: null,
+  });
+  // vertical elbows (start bottom -> end top, and reverse)
+  cands.push({
+    pts: [
+      [sB.x, sB.y],
+      [sB.x, midY],
+      [eT.x, midY],
+      [eT.x, eT.y],
+    ],
+    roundness: null,
+  });
+  cands.push({
+    pts: [
+      [sT.x, sT.y],
+      [sT.x, (sT.y + eB.y) / 2],
+      [eB.x, (sT.y + eB.y) / 2],
+      [eB.x, eB.y],
+    ],
+    roundness: null,
+  });
+  // around the outside of everything
+  cands.push({
+    pts: [
+      [sB.x, sB.y],
+      [sB.x, belowY],
+      [eB.x, belowY],
+      [eB.x, eB.y],
+    ],
+    roundness: null,
+  });
+  cands.push({
+    pts: [
+      [sT.x, sT.y],
+      [sT.x, aboveY],
+      [eT.x, aboveY],
+      [eT.x, eT.y],
+    ],
+    roundness: null,
+  });
+  cands.push({
+    pts: [
+      [sR.x, sR.y],
+      [rightX, sR.y],
+      [rightX, eR.y],
+      [eR.x, eR.y],
+    ],
+    roundness: null,
+  });
+  cands.push({
+    pts: [
+      [sL.x, sL.y],
+      [leftX, sL.y],
+      [leftX, eL.y],
+      [eL.x, eL.y],
+    ],
+    roundness: null,
+  });
+  void boxes;
+  return cands;
+}
+
+function chooseAvoidingRoute(
+  src: Element,
+  dst: Element,
+  obstacleBoxes: Box[],
+  opts: ArrowOpts,
+  routing: Routing,
+  gap: number,
+  requested: RouteCandidate | null,
+): RouteCandidate {
+  const candidates = orthoCandidates(src, dst, obstacleBoxes, gap);
+
+  // A requested route that is clean wins (preserves the user's intended routing).
+  if (requested && !polylineHitsBoxes(requested.pts, obstacleBoxes, 4)) return requested;
+
+  const pool = requested ? [requested, ...candidates] : candidates;
+  let best = pool[0];
+  let bestScore = Infinity;
+  for (const c of pool) {
+    let hits = 0;
+    for (let i = 0; i < c.pts.length - 1; i++) {
+      for (const box of obstacleBoxes) {
+        if (segmentHitsBox(c.pts[i], c.pts[i + 1], box, 4)) hits++;
+      }
+    }
+    // Prefer the requested route when it has the same number of hits, then shortest.
+    const isRequested = c === requested ? -0.5 : 0;
+    const score = hits * 1e6 + polylineLen(c.pts) + isRequested;
+    if (score < bestScore) {
+      bestScore = score;
+      best = c;
+    }
+  }
+  void routing;
+  return best;
 }
 
 /** Build an arrow (possibly elbow/looping) between two existing elements, with bindings. */
 export function buildArrowBetween(src: Element, dst: Element, opts: ArrowOpts): Element | null {
   const gap = opts.gap ?? 6;
-  let routing: Routing = opts.routing ?? "straight";
+  const routing: Routing = opts.routing ?? "straight";
+  const obstacleEls = (opts.obstacles ?? []).filter((o) => o && o.id !== src.id && o.id !== dst.id);
+  const obstacleBoxes = obstacleEls.map(boxOfElement);
+
+  const makeArrow = (c: RouteCandidate): Element =>
+    absoluteToLinear("arrow", c.pts, {
+      id: opts.id,
+      strokeColor: opts.strokeColor,
+      strokeWidth: opts.strokeWidth,
+      strokeStyle: opts.strokeStyle,
+      roughness: opts.roughness,
+      opacity: opts.opacity,
+      roundness: c.roundness,
+      startBinding: bindingFor(src, c.startFocus ?? 0, gap),
+      endBinding: bindingFor(dst, c.endFocus ?? 0, gap),
+      startArrowhead: opts.startArrowhead ?? null,
+      endArrowhead: opts.endArrowhead === undefined ? "arrow" : opts.endArrowhead,
+      groupIds: opts.groupIds,
+    });
 
   // self loop
   if (src.id === dst.id) {
@@ -489,7 +733,7 @@ export function buildArrowBetween(src: Element, dst: Element, opts: ArrowOpts): 
       [src.x + src.width / 2, top - 44 - gap],
       [src.x + src.width / 2, top - gap],
     ];
-    const arrow = absoluteToLinear("arrow", abs, {
+    return absoluteToLinear("arrow", abs, {
       id: opts.id,
       strokeColor: opts.strokeColor,
       strokeWidth: opts.strokeWidth,
@@ -503,52 +747,34 @@ export function buildArrowBetween(src: Element, dst: Element, opts: ArrowOpts): 
       startBinding: bindingFor(src, -0.4, gap),
       endBinding: bindingFor(src, 0, gap),
     });
-    return arrow;
   }
+
+  let requested: RouteCandidate;
 
   if (opts.startSide && opts.endSide && routing === "straight") {
     const s = sidePoint(src, opts.startSide, gap);
     const e = sidePoint(dst, opts.endSide, gap);
-    return absoluteToLinear("arrow", [[s.x, s.y], [e.x, e.y]], {
-      id: opts.id,
-      strokeColor: opts.strokeColor,
-      strokeWidth: opts.strokeWidth,
-      strokeStyle: opts.strokeStyle,
-      roughness: opts.roughness,
-      opacity: opts.opacity,
-      startBinding: bindingFor(src, 0, gap),
-      endBinding: bindingFor(dst, 0, gap),
-      startArrowhead: opts.startArrowhead ?? null,
-      endArrowhead: opts.endArrowhead === undefined ? "arrow" : opts.endArrowhead,
-      groupIds: opts.groupIds,
-    });
-  }
-
-  if (routing === "straight") {
+    requested = {
+      pts: [
+        [s.x, s.y],
+        [e.x, e.y],
+      ],
+      roundness: undefined,
+    };
+  } else if (routing === "straight") {
     const c1 = center(src);
     const c2 = center(dst);
     const s = borderPoint(src, c2, gap);
     const e = borderPoint(dst, c1, gap);
-    const abs: Array<[number, number]> = [
-      [s.x, s.y],
-      [e.x, e.y],
-    ];
-    return absoluteToLinear("arrow", abs, {
-      id: opts.id,
-      strokeColor: opts.strokeColor,
-      strokeWidth: opts.strokeWidth,
-      strokeStyle: opts.strokeStyle,
-      roughness: opts.roughness,
-      opacity: opts.opacity,
-      startBinding: bindingFor(src, s.focus, gap),
-      endBinding: bindingFor(dst, e.focus, gap),
-      startArrowhead: opts.startArrowhead ?? null,
-      endArrowhead: opts.endArrowhead === undefined ? "arrow" : opts.endArrowhead,
-      groupIds: opts.groupIds,
-    });
-  }
-
-  if (routing === "elbow") {
+    requested = {
+      pts: [
+        [s.x, s.y],
+        [e.x, e.y],
+      ],
+      startFocus: s.focus,
+      endFocus: e.focus,
+    };
+  } else if (routing === "elbow") {
     const c1 = center(src);
     const c2 = center(dst);
     let startSide = opts.startSide;
@@ -585,88 +811,84 @@ export function buildArrowBetween(src: Element, dst: Element, opts: ArrowOpts): 
         abs.push([s.x, s.y], [s.x, midY], [e.x, midY], [e.x, e.y]);
       }
     }
-    return absoluteToLinear("arrow", abs, {
-      id: opts.id,
-      strokeColor: opts.strokeColor,
-      strokeWidth: opts.strokeWidth,
-      strokeStyle: opts.strokeStyle,
-      roughness: opts.roughness,
-      opacity: opts.opacity,
-      roundness: null,
-      startBinding: bindingFor(src, 0, gap),
-      endBinding: bindingFor(dst, 0, gap),
-      startArrowhead: opts.startArrowhead ?? null,
-      endArrowhead: opts.endArrowhead === undefined ? "arrow" : opts.endArrowhead,
-      groupIds: opts.groupIds,
-    });
-  }
-
-  // "below" | "right" | "above": route around the graph
-  if (routing === "below" || routing === "above") {
+    requested = { pts: abs, roundness: null };
+  } else if (routing === "below" || routing === "above") {
     const s = sidePoint(src, "bottom", gap);
     const e = sidePoint(dst, "bottom", gap);
     const dir = routing === "below" ? 1 : -1;
     const sPt = routing === "below" ? s : sidePoint(src, "top", gap);
     const ePt = routing === "below" ? e : sidePoint(dst, "top", gap);
     const outerLocal = dir > 0 ? Math.max(sPt.y, ePt.y) + 44 : Math.min(sPt.y, ePt.y) - 44;
-    const outer = opts.outside
+    const srcBox = boxOfElement(src);
+    const dstBox = boxOfElement(dst);
+    const spanMinX = Math.min(srcBox.minX, dstBox.minX);
+    const spanMaxX = Math.max(srcBox.maxX, dstBox.maxX);
+    // Only obstacles overlapping the horizontal span can block a below/above detour.
+    const relevant = obstacleBoxes.filter((b) => b.maxX >= spanMinX - 8 && b.minX <= spanMaxX + 8);
+    const all = unionBoxes([
+      ...(opts.outside ? [opts.outside] : []),
+      srcBox,
+      dstBox,
+      ...relevant,
+    ]);
+    const outer = all
       ? dir > 0
-        ? Math.max(opts.outside.maxY + 44, outerLocal)
-        : Math.min(opts.outside.minY - 44, outerLocal)
+        ? Math.max(all.maxY + 44, outerLocal)
+        : Math.min(all.minY - 44, outerLocal)
       : outerLocal;
-    const abs: Array<[number, number]> = [
-      [sPt.x, sPt.y],
-      [sPt.x, outer],
-      [ePt.x, outer],
-      [ePt.x, ePt.y],
-    ];
-    return absoluteToLinear("arrow", abs, {
-      id: opts.id,
-      strokeColor: opts.strokeColor,
-      strokeWidth: opts.strokeWidth,
-      strokeStyle: opts.strokeStyle,
-      roughness: opts.roughness,
-      opacity: opts.opacity,
+    requested = {
+      pts: [
+        [sPt.x, sPt.y],
+        [sPt.x, outer],
+        [ePt.x, outer],
+        [ePt.x, ePt.y],
+      ],
       roundness: null,
-      startBinding: bindingFor(src, 0, gap),
-      endBinding: bindingFor(dst, 0, gap),
-      startArrowhead: opts.startArrowhead ?? null,
-      endArrowhead: opts.endArrowhead === undefined ? "arrow" : opts.endArrowhead,
-      groupIds: opts.groupIds,
-    });
-  }
-
-  // "far-right" | "right": route around the right side (far-right uses the global outside box)
-  {
+    };
+  } else {
+    // "far-right" | "right": route around the right side
     const sPt = sidePoint(src, "right", gap);
     const ePt = sidePoint(dst, "right", gap);
     const localOuter = Math.max(src.x + src.width, dst.x + dst.width) + 44 + gap;
+    const srcBox = boxOfElement(src);
+    const dstBox = boxOfElement(dst);
+    const spanMinY = Math.min(srcBox.minY, dstBox.minY);
+    const spanMaxY = Math.max(srcBox.maxY, dstBox.maxY);
+    // Only obstacles overlapping the vertical span can block a right-side detour.
+    const relevant = obstacleBoxes.filter((b) => b.maxY >= spanMinY - 8 && b.minY <= spanMaxY + 8);
+    const all = unionBoxes([
+      ...(opts.outside ? [opts.outside] : []),
+      srcBox,
+      dstBox,
+      ...relevant,
+    ]);
     const outer =
-      routing === "far-right" && opts.outside ? Math.max(opts.outside.maxX + 44, localOuter) : localOuter;
-    const abs: Array<[number, number]> = [
-      [sPt.x, sPt.y],
-      [outer, sPt.y],
-      [outer, ePt.y],
-      [ePt.x, ePt.y],
-    ];
-    return absoluteToLinear("arrow", abs, {
-      id: opts.id,
-      strokeColor: opts.strokeColor,
-      strokeWidth: opts.strokeWidth,
-      strokeStyle: opts.strokeStyle,
-      roughness: opts.roughness,
-      opacity: opts.opacity,
+      routing === "far-right" && all ? Math.max(all.maxX + 44, localOuter) : localOuter;
+    requested = {
+      pts: [
+        [sPt.x, sPt.y],
+        [outer, sPt.y],
+        [outer, ePt.y],
+        [ePt.x, ePt.y],
+      ],
       roundness: null,
-      startBinding: bindingFor(src, 0, gap),
-      endBinding: bindingFor(dst, 0, gap),
-      startArrowhead: opts.startArrowhead ?? null,
-      endArrowhead: opts.endArrowhead === undefined ? "arrow" : opts.endArrowhead,
-      groupIds: opts.groupIds,
-    });
+    };
   }
+
+  if (obstacleBoxes.length) {
+    const chosen = chooseAvoidingRoute(src, dst, obstacleBoxes, opts, routing, gap, requested);
+    return makeArrow(chosen);
+  }
+  return makeArrow(requested);
 }
 
 /** Bounding box of an element in scene coordinates. */
+/** Does a point-list cross any of the given elements? Used to route explicit lines around writing. */
+export function lineCrossesObstacles(abs: Array<[number, number]>, obstacles: Element[], pad = 4): boolean {
+  if (abs.length < 2 || !obstacles.length) return false;
+  return polylineHitsBoxes(abs, obstacles.map(boxOfElement), pad);
+}
+
 export function elementBounds(el: Element): { minX: number; minY: number; maxX: number; maxY: number } {
   return { minX: el.x, minY: el.y, maxX: el.x + el.width, maxY: el.y + el.height };
 }
@@ -716,10 +938,26 @@ export function placeEdgeLabel(
   labelWidth: number,
   labelHeight: number,
   obstacles: Element[],
+  lines: Element[] = [],
 ): { x: number; y: number } {
   const anchors = polylineLabelAnchors(arrow);
   const boxes: Box[] = obstacles.map((o) => ({ minX: o.x, minY: o.y, maxX: o.x + o.width, maxY: o.y + o.height }));
+  const lineSegs: Array<[ [number, number], [number, number] ]> = [];
+  for (const line of lines) {
+    const pts: Array<[number, number]> = Array.isArray(line.points)
+      ? (line.points as Array<[number, number]>).map(([px, py]) => [line.x + px, line.y + py] as [number, number])
+      : [];
+    for (let i = 0; i < pts.length - 1; i++) lineSegs.push([pts[i], pts[i + 1]]);
+  }
   let fallback: { x: number; y: number } | null = null;
+  const isFree = (c: { x: number; y: number }): boolean => {
+    const labelBox: Box = { minX: c.x, minY: c.y, maxX: c.x + labelWidth, maxY: c.y + labelHeight };
+    if (boxes.some((b) => overlaps(labelBox, b))) return false;
+    for (const [a, b] of lineSegs) {
+      if (segmentHitsBox(a, b, labelBox, 2)) return false;
+    }
+    return true;
+  };
   for (const a of anchors) {
     const candidates: Array<{ x: number; y: number }> = a.horizontal
       ? [
@@ -732,8 +970,26 @@ export function placeEdgeLabel(
         ];
     for (const c of candidates) {
       if (!fallback) fallback = c;
-      const labelBox: Box = { minX: c.x, minY: c.y, maxX: c.x + labelWidth, maxY: c.y + labelHeight };
-      if (!boxes.some((b) => overlaps(labelBox, b))) return c;
+      if (isFree(c)) return c;
+    }
+  }
+  // Try a few extra offsets before falling back (label may be squeezed between nodes).
+  for (const a of anchors) {
+    const extra: Array<{ x: number; y: number }> = a.horizontal
+      ? [
+          { x: a.x - labelWidth / 2, y: a.y - labelHeight - 18 },
+          { x: a.x - labelWidth / 2, y: a.y + 18 },
+          { x: a.x - labelWidth / 2, y: a.y - labelHeight - 30 },
+          { x: a.x - labelWidth / 2, y: a.y + 30 },
+        ]
+      : [
+          { x: a.x + 20, y: a.y - labelHeight / 2 },
+          { x: a.x - labelWidth - 20, y: a.y - labelHeight / 2 },
+          { x: a.x + 32, y: a.y - labelHeight / 2 },
+          { x: a.x - labelWidth - 32, y: a.y - labelHeight / 2 },
+        ];
+    for (const c of extra) {
+      if (isFree(c)) return c;
     }
   }
   return fallback ?? { x: arrow.x, y: arrow.y - labelHeight - 8 };

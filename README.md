@@ -17,7 +17,7 @@ This one program does two jobs:
 1. **MCP server (stdio)** — the tools listed below.
 2. **Local bridge (HTTP + WebSocket on `127.0.0.1:3001`)** — serves the browser page, and pushes scene updates / animation plans to it over `/ws`. It also stores the scene on disk.
 
-The page is real Excalidraw (the official `@excalidraw/excalidraw` package). For every tool call the server sends an **animation plan** (add shape, type text, draw arrow, move camera), and the page plays it locally using Excalidraw's own JS API (`updateScene`, `scrollToContent`). Because all motion runs in the browser, the LLM sends **one** compact tool call per diagram instead of one per shape or frame.
+The page is real Excalidraw (the official `@excalidraw/excalidraw` package). For every tool call the server sends an **animation plan** (add shape, type text, draw arrow, move camera), and the page plays it locally using Excalidraw's own JS API (`updateScene`, `scrollToContent`). The agent streams the drawing in small `draw_elements` calls (1–3 elements per call) as it thinks; the browser queues each call and animates it smoothly one after another.
 
 If port 3001 is already taken (a standalone bridge is running), the MCP process does not start a second server; it just forwards tool calls to the running bridge over HTTP (`/api/rpc`). So `npm start` and OpenCode never fight over the port.
 
@@ -63,7 +63,9 @@ npm start            # standalone bridge on http://127.0.0.1:3001
 
 Keep it running. Open **http://127.0.0.1:3001** — the page connects to the bridge and shows a green "Live MCP connected" pill when it's ready. Then ask OpenCode:
 
-> clear the canvas and explain how DNS resolution works using excalidraw
+> explain how DNS resolution works using excalidraw
+
+New questions/drawings are placed in fresh space to the right of existing content (never clearing unless you explicitly ask). You can also say "clear the canvas and ..." to reset.
 
 `npm start` is optional, but recommended: without it the MCP process starts the bridge itself when OpenCode spawns it, so the page only works while that OpenCode session is alive. With `npm start`, the page exists before you chat and reconnects automatically.
 
@@ -75,18 +77,17 @@ Keep it running. Open **http://127.0.0.1:3001** — the page connects to the bri
 
 | Tool | What it does |
 |---|---|
-| `draw_diagram` | One call draws a whole flowchart/concept map: `nodes: [{id?, label, shape?, color?, x?, y?, w?, h?, ...}]`, `edges: [{from, to, label?, style?, color?, arrowhead?, both?, routing?}]`, `texts: [notes]`. Server handles layout (`LR`/`TB`/`grid`/`free`), sizing, arrow routing/binding, and animates it. Returns element ids. |
-| `draw_elements` | Lower-level: draws raw elements in array order — `rectangle`, `ellipse`, `diamond`, `note` (with optional `label`), `text`, `arrow`/`line` (point lists or `from`/`to` existing ids), `freedraw` (pen strokes, `points: [[x,y],...]`), `frame`. For icons, doodles, custom layouts. |
-| `update_elements` | Updates by id: label/text, color, `x`/`y`, `width`/`height`, opacity, arrowheads, etc. Tweened/typed animation. |
+| `draw_elements` | **Live streaming tool.** Call it repeatedly with 1–3 elements (max 6 per call) as the explanation unfolds; each call animates immediately and queues behind previous calls. Specs: `rectangle`, `ellipse`, `diamond`, `note` (optional `label`), `text`, `arrow`/`line` (bound via `from`/`to` ids or explicit points), `freedraw`, `frame`. `place: right|below|left|above` shifts a new batch into fresh space without clearing. Arrows are auto-routed around nodes, labels, notes and text. |
+| `update_elements` | Updates by id: label/text, color, `x`/`y`, `width`/`height`, opacity, arrowheads, etc. Tweened/typed animation. Use this to annotate existing content instead of redrawing. |
 | `delete_elements` | Fades out elements; bound labels go too, attached arrows stay but unbind. |
-| `clear_canvas` | Fades out everything. Call before a fresh `draw_diagram` (drawing appends). |
-| `get_scene` | Compact summary of the canvas (ids, types, labels, arrow bindings, bounds) so the agent can reference elements. |
+| `clear_canvas` | Fades out everything. Only for explicit "clear/reset" requests — never used automatically for a new question. |
+| `get_scene` | Compact summary of the canvas (ids, types, labels, arrow bindings, bounds) plus `nextArea` (fresh empty x/y to the right) for starting a new drawing without clearing. |
 | `focus` | Moves/zooms the camera, all content or specific ids. |
 | `save_diagram` | Saves `scenes/<name>.excalidraw`. |
 
 Shapes: rectangle (rounded), ellipse, diamond, note (sticky yellow). Colors: `blue green orange purple teal red pink yellow gray` or hex via `stroke`/`bg`. Edge `style`: `solid dashed dotted`. `speed`: `fast|normal|slow`.
 
-**Typical agent use:** `clear_canvas` (optional) → one `draw_diagram` call → reply to you in text. For follow-ups: `get_scene` to find ids, then `update_elements` / `delete_elements` / `draw_elements` (appends). Tool results return immediately with `animationMs`; the animation plays while the LLM keeps talking. If a new tool call arrives mid-animation, the page jumps the old plan to its final state and starts the new one.
+**Typical agent use:** call `get_scene` for `nextArea` (or `draw_elements` with `place:'right'`) → stream the drawing with many small `draw_elements` calls → reply to you in text. For follow-ups about what is on screen, use `get_scene` and `update_elements` / `draw_elements` (appends) rather than clearing. Tool results return immediately with `animationMs`; animations play while the LLM keeps talking and queue in order if new calls arrive mid-animation.
 
 ## Animation
 
@@ -96,6 +97,7 @@ Shapes: rectangle (rounded), ellipse, diamond, note (sticky yellow). Colors: `bl
 - updates: position/size/opacity/color tween; changed labels re-type
 - deletes/clear: fade out
 - camera: Excalidraw's built-in `scrollToContent(..., { animate: true })` glides to fit the growing content
+- new tool calls **queue** behind the current animation instead of jumping the current one to its final state, so streaming stays visible end to end.
 
 The page runs this with `requestAnimationFrame` (~30 fps) and `excalidrawAPI.updateScene`.
 
